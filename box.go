@@ -498,6 +498,9 @@ func New(options Options) (instance *Box, err error) {
 			service.MustRegister[adapter.V2RayServer](ctx, v2rayServer)
 		}
 	}
+
+	internalServices = append(internalServices, initSmartServices(ctx, logFactory, options, experimentalOptions)...)
+
 	var ntpService *ntp.Service
 	if ntpOptions.Enabled {
 		if ntpOptions.WriteToSystem {
