@@ -53,18 +53,18 @@ const (
 
 type LoadBalance struct {
 	outbound.Adapter
-	ctx                 context.Context
-	outbound            adapter.OutboundManager
-	logger              log.ContextLogger
-	tags                []string
-	link                string
-	interval            time.Duration
-	idleTimeout         time.Duration
-	ttl                 time.Duration
-	group               *LoadBalanceGroup
-	strategy            string
-	providerAccess      sync.Mutex
-	providerUpdateCheck providerUpdateCheckScheduler
+	ctx                          context.Context
+	outbound                     adapter.OutboundManager
+	logger                       log.ContextLogger
+	tags                         []string
+	link                         string
+	interval                     time.Duration
+	idleTimeout                  time.Duration
+	ttl                          time.Duration
+	group                        *LoadBalanceGroup
+	strategy                     string
+	providerAccess               sync.Mutex
+	providerUpdateCheck          providerUpdateCheckScheduler
 
 	provider       adapter.ProviderManager
 	providers      map[string]adapter.Provider
@@ -87,16 +87,16 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 		return nil, E.New("load-balance strategy not found: ", strategy)
 	}
 	outbound := &LoadBalance{
-		Adapter:     outbound.NewAdapter(C.TypeLoadBalance, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
-		ctx:         ctx,
-		outbound:    service.FromContext[adapter.OutboundManager](ctx),
-		logger:      logger,
-		tags:        options.Outbounds,
-		link:        options.URL,
-		interval:    time.Duration(options.Interval),
-		ttl:         time.Duration(options.TTL),
-		idleTimeout: time.Duration(options.IdleTimeout),
-		strategy:    strategy,
+		Adapter:                      outbound.NewAdapter(C.TypeLoadBalance, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		ctx:                          ctx,
+		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
+		logger:                       logger,
+		tags:                         options.Outbounds,
+		link:                         options.URL,
+		interval:                     time.Duration(options.Interval),
+		ttl:                          time.Duration(options.TTL),
+		idleTimeout:                  time.Duration(options.IdleTimeout),
+		strategy:                     strategy,
 
 		provider:       service.FromContext[adapter.ProviderManager](ctx),
 		providers:      make(map[string]adapter.Provider),
@@ -107,12 +107,10 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 		include:         (*regexp.Regexp)(options.Include),
 		useAllProviders: options.UseAllProviders,
 	}
-	tagSet := make(map[string]struct{}, len(outbound.tags))
-	for _, tag := range outbound.tags {
-		if _, loaded := tagSet[tag]; loaded {
+	for i, tag := range outbound.tags {
+		if slices.Contains(outbound.tags[:i], tag) {
 			return nil, E.New("duplicate tag: ", tag)
 		}
-		tagSet[tag] = struct{}{}
 	}
 	return outbound, nil
 }
@@ -217,6 +215,7 @@ func (s *LoadBalance) SelectConnection(metadata *adapter.InboundContext) adapter
 }
 
 func (s *LoadBalance) AttachConnection(closer io.Closer) func() {
+	s.group.Touch()
 	return s.group.interruptGroup.Add(closer, true)
 }
 
@@ -264,9 +263,7 @@ func (s *LoadBalance) CheckOutbounds() {
 	s.group.CheckOutbounds(true)
 }
 
-func (s *LoadBalance) OnConnectionFailure(context.Context) {
-	go s.group.CheckOutbounds(true)
-}
+func (s *LoadBalance) OnConnectionFailure(context.Context) {}
 
 func (s *LoadBalance) InterfaceUpdated(context.Context) {
 	group := s.group
@@ -295,12 +292,10 @@ func (s *LoadBalance) DialContext(ctx context.Context, network string, destinati
 	}
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err == nil {
-		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
+		return s.group.newConn(outbound.Tag(), conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
-		s.OnConnectionFailure(ctx)
-	}
+	s.group.onOutboundFailed(outbound, network)
 	return nil, err
 }
 
@@ -313,12 +308,10 @@ func (s *LoadBalance) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	}
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err == nil {
-		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
+		return s.group.newPacketConn(outbound.Tag(), conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
-		s.OnConnectionFailure(ctx)
-	}
+	s.group.onOutboundFailed(outbound, N.NetworkUDP)
 	return nil, err
 }
 
@@ -356,11 +349,7 @@ func (s *LoadBalance) onProviderUpdated(tag string) error {
 		s.group.history.NotifyUpdated()
 	}
 	if s.isGroupActive() {
-		s.group.access.Lock()
-		if s.group.ticker != nil {
-			s.group.ticker.Reset(s.group.interval)
-		}
-		s.group.access.Unlock()
+		s.group.resetTicker()
 		s.providerUpdateCheck.Schedule(func() {
 			_, _ = s.group.urlTestWait(s.ctx, false)
 		})
@@ -372,32 +361,47 @@ type outboundMatcher = func(outbound adapter.Outbound) bool
 
 type strategyFn = func(metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound
 
+type loadBalanceConnItem struct {
+	tag                string
+	conn               io.Closer
+	isExternal         bool
+	isResourceDownload bool
+}
+
 type LoadBalanceGroup struct {
-	ctx context.Context
-	// router                       adapter.Router
-	tag             string
-	outbound        adapter.OutboundManager
-	pause           pause.Manager
-	pauseCallback   *list.Element[pause.Callback]
-	logger          log.Logger
-	outbounds       []adapter.Outbound
-	outboundsAccess sync.RWMutex
-	link            string
-	interval        time.Duration
-	idleTimeout     time.Duration
-	ttl             time.Duration
-	history         *urltest.HistoryStorage
-	checking        sync.Mutex
-	fallbackIdx     atomic.Uint32
-	fallbackAccess  sync.Mutex
-	interruptGroup  *interrupt.Group
-	access          sync.Mutex
-	ticker          *time.Ticker
-	close           chan struct{}
-	started         atomic.Bool
-	closed          bool
-	lastActive      common.TypedValue[time.Time]
-	strategyFn      strategyFn
+	ctx                          context.Context
+	tag                          string
+	outbound                     adapter.OutboundManager
+	pause                        pause.Manager
+	pauseCallback                *list.Element[pause.Callback]
+	logger                       log.Logger
+	outbounds                    []adapter.Outbound
+	outboundsAccess              sync.RWMutex
+	link                         string
+	interval                     time.Duration
+	idleTimeout                  time.Duration
+	ttl                          time.Duration
+	history                      *urltest.HistoryStorage
+	checking                     sync.Mutex
+	fallbackIdx                  atomic.Uint32
+	fallbackAccess               sync.Mutex
+	interruptGroup               *interrupt.Group
+	access                       sync.Mutex
+	ticker                       *time.Ticker
+	close                        chan struct{}
+	started                      atomic.Bool
+	closed                       bool
+	lastActive                   common.TypedValue[time.Time]
+
+	connAccess  sync.Mutex
+	activeConns list.List[*loadBalanceConnItem]
+
+	failedAccess         sync.Mutex
+	probePending         map[string]bool
+	cooldownEnd          map[string]time.Time
+	emergencyCooldownEnd atomic.Int64
+
+	strategyFn strategyFn
 }
 
 func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, idleTimeout time.Duration, ttl time.Duration, strategy string) (*LoadBalanceGroup, error) {
@@ -421,17 +425,19 @@ func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundMa
 		link = "https://www.gstatic.com/generate_204"
 	}
 	loadBalanceGroup := &LoadBalanceGroup{
-		ctx:            ctx,
-		outbound:       outboundManager,
-		logger:         logger,
-		link:           link,
-		interval:       interval,
-		idleTimeout:    idleTimeout,
-		ttl:            ttl,
-		history:        history,
-		close:          make(chan struct{}),
-		pause:          service.FromContext[pause.Manager](ctx),
-		interruptGroup: interrupt.NewGroup(),
+		ctx:                          ctx,
+		outbound:                     outboundManager,
+		logger:                       logger,
+		link:                         link,
+		interval:                     interval,
+		idleTimeout:                  idleTimeout,
+		ttl:                          ttl,
+		history:                      history,
+		close:                        make(chan struct{}),
+		pause:                        service.FromContext[pause.Manager](ctx),
+		interruptGroup:               interrupt.NewGroup(),
+		probePending:                 make(map[string]bool),
+		cooldownEnd:                  make(map[string]time.Time),
 	}
 	loadBalanceGroup.storeOutbounds(outbounds)
 	switch strategy {
@@ -445,12 +451,97 @@ func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundMa
 	return loadBalanceGroup, nil
 }
 
+func (g *LoadBalanceGroup) newConn(tag string, conn net.Conn, isExternal, isResourceDownload bool) net.Conn {
+	wrapped := g.interruptGroup.NewConn(conn, isExternal, isResourceDownload)
+	g.connAccess.Lock()
+	defer g.connAccess.Unlock()
+	item := &loadBalanceConnItem{
+		tag:                tag,
+		conn:               wrapped,
+		isExternal:         isExternal,
+		isResourceDownload: isResourceDownload,
+	}
+	elem := g.activeConns.PushBack(item)
+	return &lbWrappedConn{
+		Conn: wrapped,
+		onClose: func() {
+			g.connAccess.Lock()
+			g.activeConns.Remove(elem)
+			g.connAccess.Unlock()
+		},
+	}
+}
+
+func (g *LoadBalanceGroup) newPacketConn(tag string, conn net.PacketConn, isExternal, isResourceDownload bool) net.PacketConn {
+	wrapped := g.interruptGroup.NewPacketConn(conn, isExternal, isResourceDownload)
+	g.connAccess.Lock()
+	defer g.connAccess.Unlock()
+	item := &loadBalanceConnItem{
+		tag:                tag,
+		conn:               wrapped,
+		isExternal:         isExternal,
+		isResourceDownload: isResourceDownload,
+	}
+	elem := g.activeConns.PushBack(item)
+	return &lbWrappedPacketConn{
+		PacketConn: wrapped,
+		onClose: func() {
+			g.connAccess.Lock()
+			g.activeConns.Remove(elem)
+			g.connAccess.Unlock()
+		},
+	}
+}
+
+func (g *LoadBalanceGroup) interruptTag(tag string) {
+	g.connAccess.Lock()
+	var closers []io.Closer
+	for elem := g.activeConns.Front(); elem != nil; {
+		next := elem.Next()
+		if elem.Value.tag == tag {
+			if !elem.Value.isResourceDownload {
+				closers = append(closers, elem.Value.conn)
+				g.activeConns.Remove(elem)
+			}
+		}
+		elem = next
+	}
+	g.connAccess.Unlock()
+
+	for _, closer := range closers {
+		closer.Close()
+	}
+}
+
+type lbWrappedConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *lbWrappedConn) Close() error {
+	c.once.Do(c.onClose)
+	return c.Conn.Close()
+}
+
+type lbWrappedPacketConn struct {
+	net.PacketConn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *lbWrappedPacketConn) Close() error {
+	c.once.Do(c.onClose)
+	return c.PacketConn.Close()
+}
+
 func (g *LoadBalanceGroup) PostStart() {
 	g.access.Lock()
 	defer g.access.Unlock()
 	g.started.Store(true)
 	g.lastActive.Store(time.Now())
-	go g.CheckOutbounds(false)
+
+	go g.startupCheckWithBackoff()
 }
 
 func (g *LoadBalanceGroup) Touch() {
@@ -467,6 +558,15 @@ func (g *LoadBalanceGroup) Touch() {
 	g.ticker = ticker
 	g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, nil)
 	go g.loopCheck(ticker, g.close)
+}
+
+func (g *LoadBalanceGroup) resetTicker() {
+	g.access.Lock()
+	defer g.access.Unlock()
+	g.lastActive.Store(time.Now())
+	if g.ticker != nil {
+		g.ticker.Reset(g.interval)
+	}
 }
 
 func (g *LoadBalanceGroup) Close() error {
@@ -553,8 +653,6 @@ func updateLoadBalanceURLTestHistory(outboundManager adapter.OutboundManager, hi
 	return updateLoadBalanceURLTestHistoryFromLeaves(history, tag, leaves)
 }
 
-// collectLoadBalanceURLTestLeafHistory follows the selected member of selector-like groups,
-// but includes every member of load-balance groups, which have no global selection.
 func collectLoadBalanceURLTestLeafHistory(outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, outbounds []adapter.Outbound, visiting map[string]bool) map[string]*adapter.URLTestHistory {
 	leaves := make(map[string]*adapter.URLTestHistory)
 	for _, detour := range outbounds {
@@ -610,8 +708,6 @@ func updateLoadBalanceURLTestHistoryFromLeaves(history *urltest.HistoryStorage, 
 			first = false
 		}
 	}
-	// A load-balance group can route through any available leaf, so its delay is
-	// represented by the arithmetic mean instead of a fabricated selected leaf.
 	groupHistory := &adapter.URLTestHistory{
 		Time:  oldestTime,
 		Delay: uint16(totalDelay / uint64(len(leaves))),
@@ -652,7 +748,12 @@ func (g *LoadBalanceGroup) aliveForTestURL(proxy adapter.Outbound, network strin
 	if !slices.Contains(proxy.Network(), network) {
 		return false
 	}
-	return g.history.LoadURLTestHistory(proxy.Tag()) != nil
+
+	history := g.history.LoadURLTestHistory(RealTag(proxy, network))
+	if history == nil {
+		history = g.history.LoadURLTestHistory(proxy.Tag())
+	}
+	return history != nil && history.Delay > 0
 }
 
 func metadataNetwork(metadata *adapter.InboundContext) string {
@@ -694,6 +795,171 @@ func (g *LoadBalanceGroup) filterOutboundsByNetwork(outbounds []adapter.Outbound
 
 func (g *LoadBalanceGroup) aliveForMetadata(proxy adapter.Outbound, metadata *adapter.InboundContext) bool {
 	return g.aliveForTestURL(proxy, metadataNetwork(metadata), make(map[string]bool))
+}
+
+func (g *LoadBalanceGroup) hasAliveOutbound() bool {
+	for _, detour := range g.loadOutbounds() {
+		if g.aliveForTestURL(detour, N.NetworkTCP, make(map[string]bool)) ||
+			g.aliveForTestURL(detour, N.NetworkUDP, make(map[string]bool)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *LoadBalanceGroup) onOutboundFailed(failedOutbound adapter.Outbound, network string) {
+	outbounds := g.loadOutbounds()
+	if len(outbounds) <= 1 {
+		return
+	}
+
+	tag := failedOutbound.Tag()
+	now := time.Now()
+
+	if now.UnixNano() < g.emergencyCooldownEnd.Load() {
+		return
+	}
+
+	g.failedAccess.Lock()
+	if end, ok := g.cooldownEnd[tag]; ok && now.Before(end) {
+		g.failedAccess.Unlock()
+		return
+	}
+	if g.probePending[tag] {
+		g.failedAccess.Unlock()
+		return
+	}
+	g.probePending[tag] = true
+	g.failedAccess.Unlock()
+
+	time.AfterFunc(3*time.Second, func() {
+		defer func() {
+			g.failedAccess.Lock()
+			delete(g.probePending, tag)
+			g.failedAccess.Unlock()
+		}()
+
+		if g.ctx.Err() != nil {
+			return
+		}
+
+		testCtx, cancel := context.WithTimeout(g.ctx, 2500*time.Millisecond)
+		defer cancel()
+
+		delay, err := urltest.URLTest(testCtx, g.link, failedOutbound)
+		if err != nil {
+			g.history.DeleteURLTestHistory(tag)
+			g.history.DeleteURLTestHistory(RealTag(failedOutbound, network))
+
+			// Unconditionally interrupt lingering connections attached to this dead outbound
+			g.interruptTag(tag)
+
+			if g.tag != "" {
+				updateLoadBalanceURLTestHistory(g.outbound, g.history, g.tag, g.loadOutbounds())
+			}
+
+			allOutbounds := g.loadOutbounds()
+			allDead := true
+			for _, o := range allOutbounds {
+				if g.aliveForTestURL(o, network, make(map[string]bool)) {
+					allDead = false
+					break
+				}
+			}
+
+			if allDead {
+				g.emergencyCooldownEnd.Store(time.Now().Add(90 * time.Second).UnixNano())
+
+				isActive := time.Since(g.lastActive.Load()) <= g.idleTimeout
+				if isActive {
+					go func() {
+						g.CheckOutbounds(false)
+						g.resetTicker()
+					}()
+				}
+			}
+		} else {
+			prevHistory := g.history.LoadURLTestHistory(tag)
+			effectiveDelay := delay
+			if prevHistory != nil && prevHistory.Delay > 0 {
+				effectiveDelay = prevHistory.Delay
+			}
+			g.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+				Time:  time.Now(),
+				Delay: effectiveDelay,
+			})
+
+			realTag := RealTag(failedOutbound, network)
+			if realTag != tag {
+				prevRealHistory := g.history.LoadURLTestHistory(realTag)
+				effectiveRealDelay := delay
+				if prevRealHistory != nil && prevRealHistory.Delay > 0 {
+					effectiveRealDelay = prevRealHistory.Delay
+				}
+				g.history.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
+					Time:  time.Now(),
+					Delay: effectiveRealDelay,
+				})
+			}
+
+			g.failedAccess.Lock()
+			g.cooldownEnd[tag] = time.Now().Add(60 * time.Second)
+			g.failedAccess.Unlock()
+
+			if g.tag != "" {
+				updateLoadBalanceURLTestHistory(g.outbound, g.history, g.tag, g.loadOutbounds())
+			}
+		}
+	})
+}
+
+func (g *LoadBalanceGroup) startupCheckWithBackoff() {
+	if g.hasAliveOutbound() {
+		return
+	}
+
+	backoffs := []time.Duration{
+		15 * time.Second,
+		20 * time.Second,
+		25 * time.Second,
+	}
+
+	for _, delay := range backoffs {
+		if delay >= g.interval {
+			delay = g.interval
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-g.close:
+			timer.Stop()
+			return
+		case <-g.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		if time.Since(g.lastActive.Load()) > g.idleTimeout {
+			return
+		}
+
+		if g.hasAliveOutbound() {
+			return
+		}
+
+		res, _ := g.urlTestWait(g.ctx, true)
+		if len(res) > 0 {
+			g.logger.Debug("loadbalance startup probe succeeded")
+			return
+		} else {
+			g.logger.Debug("loadbalance startup probe failed, retrying after backoff: ", delay)
+		}
+
+		if delay == g.interval {
+			return
+		}
+	}
 }
 
 func (g *LoadBalanceGroup) nextFallback(outbounds []adapter.Outbound, metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound {
@@ -745,7 +1011,6 @@ func getKey(metadata *adapter.InboundContext) string {
 	}
 
 	if metadataHost != "" {
-		// ip host
 		if ip := net.ParseIP(metadataHost); ip != nil {
 			return metadataHost
 		}
@@ -842,7 +1107,6 @@ func strategyConsistentHashing(g *LoadBalanceGroup, url string) strategyFn {
 			}
 		}
 
-		// when availability is poor, traverse the entire list to get the available nodes
 		for _, proxy := range outbounds {
 			if g.aliveForMetadata(proxy, metadata) {
 				if matcher != nil && !matcher(proxy) {

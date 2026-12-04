@@ -88,13 +88,10 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		include:         (*regexp.Regexp)(options.Include),
 		useAllProviders: options.UseAllProviders,
 	}
-	tagSet := make(map[string]struct{}, len(outbound.tags))
-	for _, tag := range outbound.tags {
-		_, loaded := tagSet[tag]
-		if loaded {
+	for i, tag := range outbound.tags {
+		if slices.Contains(outbound.tags[:i], tag) {
 			return nil, E.New("duplicate tag: ", tag)
 		}
-		tagSet[tag] = struct{}{}
 	}
 	return outbound, nil
 }
